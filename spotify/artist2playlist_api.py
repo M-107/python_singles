@@ -1,3 +1,5 @@
+import re
+import sys
 import time
 from datetime import datetime, timedelta
 from os import environ
@@ -44,9 +46,20 @@ def make_setlistfm_session(api_key: str) -> requests.Session:
     return session
 
 
+SETLISTFM_URL_ID = re.compile(r"-([0-9a-f]+)\.html")
+
+
 def get_artist_songs(session: requests.Session, artist: str, max_age: int) -> list[str]:
     base_url = "https://api.setlist.fm/rest/1.0"
     return get_songs_by_artist_search(session, artist, base_url, max_age)
+
+
+def split_artist_link(artist: str) -> tuple[str, str | None]:
+    """Split 'Name<>https://www.setlist.fm/setlists/name-1234abcd.html' into name and link."""
+    if "<>" not in artist:
+        return artist.strip(), None
+    name, link = artist.split("<>", 1)
+    return name.strip(), link.strip()
 
 
 def make_api_request(session: requests.Session, url: str, params: dict, timeout: int = 10) -> dict | None:
@@ -60,19 +73,36 @@ def make_api_request(session: requests.Session, url: str, params: dict, timeout:
         return None
 
 
-def find_artist_data(session: requests.Session, artist: str, base_url: str) -> tuple[str | None, str | None]:
+def find_artist_data(
+    session: requests.Session, artist: str, base_url: str, link: str | None = None
+) -> tuple[str | None, str | None]:
     print(f"Searching for artist: {artist}")
     search_url = f"{base_url}/search/artists"
-    search_params = {"artistName": artist, "p": 1}
+    search_params = {"artistName": artist, "p": 1, "sort": "relevance"}
     search_data = make_api_request(session, search_url, search_params)
     if not search_data or not search_data.get("artist"):
         print(f"No artist found for '{artist}'")
         return None, None
-    for found_artist in search_data["artist"]:
-        if found_artist["name"].lower() == artist.lower():
+    found_artists = search_data["artist"]
+    if link:
+        match = SETLISTFM_URL_ID.search(link)
+        if not match:
+            print(f"Error: Could not parse setlist.fm link: {link}")
+            return None, None
+        suffix = match.group(0)
+        for found_artist in found_artists:
+            if found_artist.get("url", "").endswith(suffix):
+                print(f"Found linked artist: {found_artist['name']} (MBID: {found_artist['mbid']})")
+                return found_artist["mbid"], found_artist["name"]
+        print(f"Error: No artist matching link {link} in the search results for '{artist}'")
+        return None, None
+    # setlist.fm uses typographic punctuation (e.g. "blink‐182" with U+2010), so compare normalized names
+    wanted = normalize_name(artist)
+    for found_artist in found_artists:
+        if normalize_name(found_artist["name"]) == wanted:
             print(f"Found exact match: {found_artist['name']} (MBID: {found_artist['mbid']})")
             return found_artist["mbid"], found_artist["name"]
-    closest = search_data["artist"][0]
+    closest = found_artists[0]
     print(f"Warning: Using closest match '{closest['name']}' for search '{artist}'")
     return closest["mbid"], closest["name"]
 
@@ -93,7 +123,7 @@ def extract_songs_from_setlists(setlists: list, max_age: int) -> tuple[dict[str,
             for set_data in setlist["sets"]["set"]:
                 if "song" in set_data:
                     for song in set_data["song"]:
-                        if "name" in song:
+                        if song.get("name"):
                             song_name = song["name"]
                             if song_name in songs:
                                 songs[song_name].append(position)
@@ -106,8 +136,9 @@ def extract_songs_from_setlists(setlists: list, max_age: int) -> tuple[dict[str,
 
 
 def get_songs_by_artist_search(session: requests.Session, artist: str, base_url: str, max_age: int) -> list[str]:
-    _, artist_name = find_artist_data(session, artist, base_url)
-    if not artist_name:
+    artist, link = split_artist_link(artist)
+    artist_mbid, _ = find_artist_data(session, artist, base_url, link)
+    if not artist_mbid:
         return []
     all_songs = {}
     page = 1
@@ -115,7 +146,7 @@ def get_songs_by_artist_search(session: requests.Session, artist: str, base_url:
     print("Processing setlists...")
     while page <= max_pages:
         setlists_url = f"{base_url}/search/setlists"
-        setlists_params = {"artistName": artist_name, "p": page}
+        setlists_params = {"artistMbid": artist_mbid, "p": page}
         setlists_data = make_api_request(session, setlists_url, setlists_params)
         if not setlists_data:
             break
@@ -215,7 +246,10 @@ def create_playlist(artist: str, songs: list, playlist_name: str, market: str) -
 @click.option(
     "-n",
     "--name",
-    help="Name of the artist (can be provided multiple times)",
+    help=(
+        "Name of the artist (can be provided multiple times). To pick a specific setlist.fm artist, "
+        "append its link: 'Name<>https://www.setlist.fm/setlists/name-1234abcd.html'"
+    ),
     multiple=True,
 )
 @click.option(
@@ -232,6 +266,8 @@ def create_playlist(artist: str, songs: list, playlist_name: str, market: str) -
     help="Maximum age of setlists in days to consider. Default is 365 days.",
 )
 def main(name, playlist_format, market, max_age):
+    # setlist.fm names contain characters a legacy Windows code page cannot print when output is piped
+    sys.stdout.reconfigure(errors="replace")
     if not name:
         print("No artist name provided, please use -n to provide one or more names")
         print("You can also use --help to see the options")
@@ -249,10 +285,11 @@ def main(name, playlist_format, market, max_age):
     session = make_setlistfm_session(environ["SETLISTFM_API_KEY"])
     environment = jinja2.Environment()
     template = environment.from_string(playlist_format)
-    for one_name in name:
+    for one_entry in name:
+        one_name, _ = split_artist_link(one_entry)
         playlist_name = template.render(name=one_name)
         print(f"\n--- Processing {one_name} ---")
-        songs = get_artist_songs(session=session, artist=one_name, max_age=max_age)
+        songs = get_artist_songs(session=session, artist=one_entry, max_age=max_age)
         if len(songs) > 0:
             print(f"Found {len(songs)} unique songs for {one_name} that were played less than {max_age} days ago")
             print("Creating playlist...")
